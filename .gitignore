@@ -33,7 +33,6 @@ logs/
 # Runtime output
 Downloaded/
 Transcripts/
-dy_downloader.db
 *.db
 *.sqlite
 *.sqlite3
@@ -43,6 +42,7 @@ config*.yml
 !config.example.yml
 .cookies.json
 config/cookies.json
+config/tiktok.cookies.txt
 .omx/
 
 # Editor / IDE local settings

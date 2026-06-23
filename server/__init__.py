@@ -1,12 +1,10 @@
-"""REST API 服务模式（可选）。
+"""Optional REST API for TikTok topic crawl jobs.
 
-依赖：fastapi, uvicorn（非强制，按需 pip install）
+Run:
+    tiktok-dl serve --host 127.0.0.1 --port 8000
 
-用法：
-    douyin-dl --serve --serve-host 127.0.0.1 --serve-port 8000
-
-接口：
-    POST /api/v1/download  {"url": "..."} -> {job_id}
+Endpoints:
+    POST /api/v1/crawl-topic
     GET  /api/v1/jobs/{job_id}
     GET  /api/v1/jobs
     GET  /api/v1/health

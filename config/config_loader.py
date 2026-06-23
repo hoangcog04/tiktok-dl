@@ -1,14 +1,14 @@
-import json
+from __future__ import annotations
+
 import logging
 import os
-import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
 
-from utils.cookie_utils import parse_cookie_header, sanitize_cookies
+from core.tiktok_models import TopicSpec
 
 from .default_config import DEFAULT_CONFIG
 
@@ -22,356 +22,204 @@ class ConfigLoader:
 
     def _load_config(self) -> Dict[str, Any]:
         config = deepcopy(DEFAULT_CONFIG)
-        override_sources: List[Dict[str, Any]] = []
-
-        if self.config_path and os.path.exists(self.config_path):
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                file_config = yaml.safe_load(f) or {}
-                config = self._merge_config(config, file_config)
-                override_sources.append(file_config)
-
-        env_config = self._load_env_config()
-        if env_config:
-            config = self._merge_config(config, env_config)
-            override_sources.append(env_config)
-
-        return self._normalize_mix_aliases(config, override_sources)
+        if self.config_path and Path(self.config_path).exists():
+            with open(self.config_path, "r", encoding="utf-8") as handle:
+                loaded = yaml.safe_load(handle) or {}
+            if not isinstance(loaded, dict):
+                raise ValueError("Config root must be a YAML object")
+            config = self._merge_config(config, loaded)
+        return self._merge_config(config, self._load_env_config())
 
     def _merge_config(self, base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-        result = base.copy()
+        result = deepcopy(base)
         for key, value in override.items():
-            if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+            if isinstance(result.get(key), dict) and isinstance(value, dict):
                 result[key] = self._merge_config(result[key], value)
             else:
-                result[key] = value
+                result[key] = deepcopy(value)
         return result
 
     def _load_env_config(self) -> Dict[str, Any]:
-        env_config = {}
-        if os.getenv("DOUYIN_COOKIE"):
-            env_config["cookie"] = os.getenv("DOUYIN_COOKIE")
-        if os.getenv("DOUYIN_PATH"):
-            env_config["path"] = os.getenv("DOUYIN_PATH")
-        if os.getenv("DOUYIN_THREAD"):
+        result: Dict[str, Any] = {}
+        mappings = {
+            "TIKTOK_PATH": "path",
+            "TIKTOK_PROXY": "proxy",
+            "TIKTOK_COOKIE_FILE": "cookie_file",
+            "TIKTOK_DATABASE_PATH": "database_path",
+        }
+        for env_name, config_key in mappings.items():
+            value = os.getenv(env_name)
+            if value:
+                result[config_key] = value
+        if os.getenv("TIKTOK_THREAD"):
             try:
-                env_config["thread"] = int(os.getenv("DOUYIN_THREAD"))
-            except (TypeError, ValueError):
-                logger.warning(
-                    "Invalid DOUYIN_THREAD value: %s, ignoring",
-                    os.getenv("DOUYIN_THREAD"),
-                )
-        if os.getenv("DOUYIN_PROXY"):
-            env_config["proxy"] = os.getenv("DOUYIN_PROXY")
-        return env_config
-
-    def _normalize_mix_aliases(
-        self, config: Dict[str, Any], override_sources: List[Dict[str, Any]]
-    ) -> Dict[str, Any]:
-        # canonical key 为 mix，allmix 作为兼容别名保留并同步
-        normalization_rules = (
-            ("number", 0),
-            ("increase", False),
-        )
-        for section, default_value in normalization_rules:
-            section_config = config.get(section)
-            if not isinstance(section_config, dict):
-                section_config = {}
-                config[section] = section_config
-
-            mix_value = section_config.get("mix")
-            allmix_value = section_config.get("allmix")
-            section_default = DEFAULT_CONFIG.get(section, {})
-            default_mix_value = (
-                section_default.get("mix", default_value)
-                if isinstance(section_default, dict)
-                else default_value
-            )
-            default_allmix_value = (
-                section_default.get("allmix", default_value)
-                if isinstance(section_default, dict)
-                else default_value
-            )
-
-            mix_is_default = mix_value == default_mix_value
-            allmix_is_default = allmix_value == default_allmix_value
-
-            mix_explicit = self._is_key_explicit_in_sources(override_sources, section, "mix")
-            allmix_explicit = self._is_key_explicit_in_sources(override_sources, section, "allmix")
-
-            if mix_explicit:
-                canonical_value = mix_value
-                if allmix_explicit and allmix_value != mix_value:
-                    logger.warning(
-                        "mix/allmix conflict detected in %s: mix=%s, allmix=%s; using mix=%s",
-                        section,
-                        mix_value,
-                        allmix_value,
-                        mix_value,
-                    )
-            elif allmix_explicit:
-                canonical_value = allmix_value
-            elif not mix_is_default:
-                canonical_value = mix_value
-                if not allmix_is_default and allmix_value != mix_value:
-                    logger.warning(
-                        "mix/allmix conflict detected in %s: mix=%s, allmix=%s; using mix=%s",
-                        section,
-                        mix_value,
-                        allmix_value,
-                        mix_value,
-                    )
-            elif not allmix_is_default:
-                canonical_value = allmix_value
-            else:
-                canonical_value = default_value
-
-            section_config["mix"] = canonical_value
-            section_config["allmix"] = canonical_value
-
-        return config
-
-    @staticmethod
-    def _is_key_explicit_in_sources(sources: List[Dict[str, Any]], section: str, key: str) -> bool:
-        for source in sources:
-            if not isinstance(source, dict):
-                continue
-            section_value = source.get(section)
-            if isinstance(section_value, dict) and key in section_value:
-                return True
-        return False
-
-    def update(self, **kwargs):
-        for key, value in kwargs.items():
-            if key in self.config:
-                if isinstance(self.config[key], dict) and isinstance(value, dict):
-                    self.config[key].update(value)
-                else:
-                    self.config[key] = value
-            else:
-                self.config[key] = value
-
-    # Keys that the desktop Settings UI lets the user edit. ``save()`` writes
-    # these back to the YAML config so changes survive a sidecar restart.
-    # Kept explicit rather than dumping everything so we don't accidentally
-    # persist runtime/secret values (cookies, links, etc.) that should stay
-    # out of the on-disk config, and so fields the user added manually to
-    # their config.yml are left untouched.
-    _UI_PERSISTED_KEYS = (
-        "path",
-        "thread",
-        "rate_limit",
-        "cover",
-        "music",
-        "avatar",
-        "json",
-        "download_pinned",
-        "proxy",
-        "retry_times",
-        "folderstyle",
-        "filename_template",
-        "folder_template",
-        "comments",
-        "live",
-        "transcript",
-        "notifications",
-    )
-
-    def save(self) -> bool:
-        """Persist UI-editable keys back to ``self.config_path``.
-
-        Returns True when a file was written, False when no config path is
-        set (e.g. ``ConfigLoader(None)`` in unit tests). Any existing keys
-        the user put in the YAML file manually are preserved by merging
-        the UI keys on top of the previously loaded file contents.
-
-        I/O errors are logged and surfaced via the return value rather than
-        raised, so a read-only disk doesn't take down the HTTP handler that
-        called us.
-        """
-        if not self.config_path:
-            return False
-        target = Path(self.config_path)
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            logger.warning("Cannot create config directory %s: %s", target.parent, exc)
-            return False
-
-        existing: Dict[str, Any] = {}
-        if target.exists():
-            try:
-                with open(target, "r", encoding="utf-8") as handle:
-                    loaded = yaml.safe_load(handle)
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except (yaml.YAMLError, OSError) as exc:
-                logger.warning(
-                    "Failed to read existing config %s for merge: %s; "
-                    "falling back to UI-only snapshot",
-                    target,
-                    exc,
-                )
-                existing = {}
-
-        for key in self._UI_PERSISTED_KEYS:
-            if key in self.config:
-                value = self.config[key]
-                # Defensive copy so a later ``config.update`` on the same
-                # process doesn't mutate what we just serialised.
-                if isinstance(value, dict):
-                    value = deepcopy(value)
-                elif isinstance(value, list):
-                    value = list(value)
-                existing[key] = value
-
-        try:
-            with open(target, "w", encoding="utf-8") as handle:
-                yaml.safe_dump(existing, handle, allow_unicode=True, sort_keys=False)
-        except OSError as exc:
-            logger.warning("Failed to write config %s: %s", target, exc)
-            return False
-
-        # ``transcript.api_key`` (Requirement 5) and other potentially
-        # sensitive fields land inside this file as plaintext. On POSIX
-        # we tighten permissions to 0o600 (owner read/write only) right
-        # after the write so a co-located malicious process or another
-        # local user can't ``cat`` the key. On Windows we skip — POSIX
-        # mode bits aren't meaningful, ACLs are the right knob, and
-        # changing them belongs to a separate hardening task.
-        if sys.platform != "win32":
-            try:
-                os.chmod(target, 0o600)
-            except OSError as exc:
-                logger.warning(
-                    "settings_chmod_failed: path=%s error=%r", target, exc
-                )
-        return True
+                result["thread"] = int(os.environ["TIKTOK_THREAD"])
+            except ValueError:
+                logger.warning("Invalid TIKTOK_THREAD; ignoring")
+        return result
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.config.get(key, default)
 
-    def get_cookies(self) -> Dict[str, str]:
-        cookies_config = self.config.get("cookies") or self.config.get("cookie")
+    def update(self, **kwargs: Any) -> None:
+        for key, value in kwargs.items():
+            if isinstance(self.config.get(key), dict) and isinstance(value, dict):
+                self.config[key].update(value)
+            else:
+                self.config[key] = value
 
-        if isinstance(cookies_config, str):
-            if cookies_config.strip().lower() == "auto":
-                return self._load_auto_cookies()
-            return self._parse_cookie_string(cookies_config)
-        elif isinstance(cookies_config, dict):
-            return sanitize_cookies(cookies_config)
-        if self._auto_cookie_enabled():
-            return self._load_auto_cookies()
-        return {}
+    def get_crawl_config(self) -> Dict[str, Any]:
+        raw = self.config.get("crawl") or {}
+        return dict(raw) if isinstance(raw, dict) else {}
 
-    def _parse_cookie_string(self, cookie_str: str) -> Dict[str, str]:
-        return sanitize_cookies(parse_cookie_header(cookie_str))
-
-    def _auto_cookie_enabled(self) -> bool:
-        raw_value = self.config.get("auto_cookie")
-        if isinstance(raw_value, str):
-            return raw_value.strip().lower() in {"1", "true", "yes", "on"}
-        return bool(raw_value)
-
-    def _load_auto_cookies(self) -> Dict[str, str]:
-        for path in self._candidate_auto_cookie_paths():
-            cookies = self._load_cookie_file(path)
-            if cookies is None:
-                continue
-            if cookies:
-                logger.info("Loaded auto cookies from %s", path)
-            return cookies
-        return {}
-
-    def _candidate_auto_cookie_paths(self) -> List[Path]:
-        config_dir = (
-            Path(self.config_path).resolve().parent if self.config_path else Path.cwd().resolve()
+    def get_cookie_file(self) -> str:
+        value = Path(str(self.config.get("cookie_file") or "config/tiktok.cookies.txt"))
+        if value.is_absolute():
+            return str(value)
+        base = (
+            Path(self.config_path).resolve().parent
+            if self.config_path
+            else Path.cwd().resolve()
         )
-        search_roots = [
-            config_dir,
-            config_dir.parent,
-            Path.cwd().resolve(),
-        ]
-        candidates: List[Path] = []
-        for root in search_roots:
-            candidates.extend(
-                [
-                    root / "config" / "cookies.json",
-                    root / ".cookies.json",
-                ]
-            )
+        return str((base / value).resolve())
 
-        unique: List[Path] = []
-        seen: set[str] = set()
-        for candidate in candidates:
-            resolved = str(candidate.resolve())
-            if resolved in seen:
+    def get_topics(self) -> List[TopicSpec]:
+        raw_topics = self.config.get("topics") or []
+        if not isinstance(raw_topics, list):
+            raise ValueError("topics must be a list")
+        topics: List[TopicSpec] = []
+        for raw in raw_topics:
+            if isinstance(raw, str):
+                topics.append(TopicSpec(name=raw))
                 continue
-            seen.add(resolved)
-            unique.append(candidate)
-        return unique
+            if not isinstance(raw, dict):
+                raise ValueError("Each topic must be a string or object")
+            name = str(raw.get("name") or "").strip()
+            if not name:
+                raise ValueError("Each topic requires a non-empty name")
+            topics.append(
+                TopicSpec(
+                    name=name,
+                    queries=self._string_list(raw.get("queries")),
+                    hashtags=self._string_list(raw.get("hashtags")),
+                    limit=self._optional_int(raw.get("limit"), field=f"{name}.limit"),
+                )
+            )
+        return topics
 
     @staticmethod
-    def _load_cookie_file(path: Path) -> Optional[Dict[str, str]]:
-        if not path.exists():
+    def _string_list(value: Any) -> List[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if not isinstance(value, list):
+            raise ValueError("queries/hashtags must be strings or lists")
+        return [str(item).strip() for item in value if str(item or "").strip()]
+
+    @staticmethod
+    def _optional_int(value: Any, *, field: str) -> Optional[int]:
+        if value is None:
             return None
         try:
-            raw_data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning("Failed to load auto cookie file %s: %s", path, exc)
-            return {}
+            return int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} must be an integer") from exc
 
-        if raw_data is None:
-            return {}
-        if not isinstance(raw_data, dict):
-            logger.warning("Auto cookie file %s is not a JSON object", path)
-            return {}
-        return sanitize_cookies(raw_data)
+    def resolve_topic_options(
+        self,
+        topic: TopicSpec,
+        *,
+        limit: Optional[int] = None,
+        days: Optional[int] = None,
+        candidate_limit: Optional[int] = None,
+        region: Optional[str] = None,
+        language: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        crawl = self.get_crawl_config()
+        resolved_limit = (
+            limit
+            if limit is not None
+            else topic.limit
+            if topic.limit is not None
+            else int(crawl.get("limit", 100))
+        )
+        resolved_days = days if days is not None else int(crawl.get("days", 30))
+        configured_candidates = (
+            candidate_limit
+            if candidate_limit is not None
+            else crawl.get("candidate_limit")
+        )
+        resolved_candidates = (
+            int(configured_candidates)
+            if configured_candidates is not None
+            else max(resolved_limit * 10, 500)
+        )
+        resolved_candidates = max(resolved_candidates, resolved_limit)
+        options = {
+            "limit": int(resolved_limit),
+            "days": int(resolved_days),
+            "candidate_limit": int(resolved_candidates),
+            "region": str(region or crawl.get("region") or "VN").upper(),
+            "language": str(language or crawl.get("language") or "vi").lower(),
+        }
+        self._validate_options(options)
+        return options
 
-    def get_links(self) -> List[str]:
-        links = self.config.get("link", [])
-        if isinstance(links, str):
-            return [links]
-        return links
+    @staticmethod
+    def _validate_options(options: Dict[str, Any]) -> None:
+        if not 1 <= options["limit"] <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        if not 0 <= options["days"] <= 365:
+            raise ValueError("days must be between 0 and 365")
+        if options["candidate_limit"] < options["limit"]:
+            raise ValueError("candidate_limit must be >= limit")
+        if not options["region"] or not options["language"]:
+            raise ValueError("region and language are required")
 
-    def validate(self) -> bool:
-        if not self.get_links():
+    def validate(self, *, require_topics: bool = True) -> bool:
+        if not str(self.config.get("path") or "").strip():
             return False
-        if not self.config.get("path"):
+        try:
+            thread = int(self.config.get("thread", 5))
+            if thread < 1:
+                raise ValueError
+            self.config["thread"] = thread
+            if require_topics and not self.get_topics():
+                return False
+            for topic in self.get_topics():
+                self.resolve_topic_options(topic)
+        except (TypeError, ValueError) as exc:
+            logger.warning("Invalid config: %s", exc)
             return False
+        return True
 
-        thread = self.config.get("thread")
-        if thread is not None:
-            try:
-                thread_val = int(thread)
-                if thread_val < 1:
-                    raise ValueError
-                self.config["thread"] = thread_val
-            except (TypeError, ValueError):
-                logger.warning("Invalid thread value: %s, using default 5", thread)
-                self.config["thread"] = 5
+    _PERSISTED_KEYS = (
+        "path",
+        "database_path",
+        "cookie_file",
+        "proxy",
+        "thread",
+        "retry_times",
+        "video_quality",
+        "crawl",
+        "topics",
+        "browser_fallback",
+        "server",
+    )
 
-        retry_times = self.config.get("retry_times")
-        if retry_times is not None:
-            try:
-                retry_val = int(retry_times)
-                if retry_val < 0:
-                    raise ValueError
-                self.config["retry_times"] = retry_val
-            except (TypeError, ValueError):
-                logger.warning("Invalid retry_times value: %s, using default 3", retry_times)
-                self.config["retry_times"] = 3
-
-        for field in ("start_time", "end_time"):
-            value = self.config.get(field)
-            if value and isinstance(value, str):
-                from datetime import datetime
-
-                try:
-                    datetime.strptime(value, "%Y-%m-%d")
-                except ValueError:
-                    logger.warning(
-                        "Invalid %s format: %s (expected YYYY-MM-DD), clearing", field, value
-                    )
-                    self.config[field] = ""
-
+    def save(self) -> bool:
+        if not self.config_path:
+            return False
+        target = Path(self.config_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            key: deepcopy(self.config[key])
+            for key in self._PERSISTED_KEYS
+            if key in self.config
+        }
+        with target.open("w", encoding="utf-8") as handle:
+            yaml.safe_dump(data, handle, allow_unicode=True, sort_keys=False)
+        if os.name != "nt":
+            os.chmod(target, 0o600)
         return True

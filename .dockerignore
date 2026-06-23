@@ -13,4 +13,5 @@ build
 Downloaded
 *.db
 .cookies.json
+config/tiktok.cookies.txt
 config.yml

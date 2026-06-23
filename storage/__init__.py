@@ -1,5 +1,3 @@
-from .database import Database
-from .file_manager import FileManager
-from .metadata_handler import MetadataHandler
+from .topic_database import TopicDatabase
 
-__all__ = ["Database", "FileManager", "MetadataHandler"]
+__all__ = ["TopicDatabase"]
