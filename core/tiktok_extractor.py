@@ -4,7 +4,7 @@ import asyncio
 import glob
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import aiofiles
 import aiohttp
@@ -15,6 +15,13 @@ from utils.logger import setup_logger
 logger = setup_logger("TikTokExtractor")
 
 
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/139.0.0.0 Safari/537.36"
+)
+
+
 def _as_int(value: Any, default: Optional[int] = 0) -> Optional[int]:
     if value is None:
         return default
@@ -22,6 +29,69 @@ def _as_int(value: Any, default: Optional[int] = 0) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _first_url_from_value(value: Any) -> str:
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, dict):
+        urls = value.get("urlList") or value.get("url_list") or value.get("urls")
+        if isinstance(urls, list) and urls:
+            return str(urls[0])
+        for key in ("url", "uri", "src"):
+            if isinstance(value.get(key), str) and value.get(key):
+                return str(value[key])
+    return ""
+
+
+def _urls_from_value(value: Any) -> List[str]:
+    urls: List[str] = []
+    if isinstance(value, str) and value:
+        urls.append(value)
+    elif isinstance(value, dict):
+        raw_urls = value.get("urlList") or value.get("url_list") or value.get("urls")
+        if isinstance(raw_urls, list):
+            urls.extend(str(url) for url in raw_urls if str(url or "").strip())
+        for key in ("url", "uri", "src"):
+            if isinstance(value.get(key), str) and value.get(key):
+                urls.append(str(value[key]))
+    return list(dict.fromkeys(urls))
+
+
+def _load_cookie_header(cookie_file: str) -> str:
+    if not str(cookie_file or "").strip():
+        return ""
+    path = Path(str(cookie_file)).expanduser()
+    if not path.is_file():
+        return ""
+    pairs: List[str] = []
+    seen = set()
+    for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") and not line.startswith("#HttpOnly_"):
+            continue
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_") :]
+        parts = line.split("\t")
+        if len(parts) != 7:
+            continue
+        _domain, _include_subdomains, _path, _secure, _expires, name, value = parts
+        name = name.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
+
+
+def _merge_urls(*groups: Iterable[str]) -> List[str]:
+    merged: List[str] = []
+    for group in groups:
+        for url in group:
+            value = str(url or "").strip()
+            if value and value not in merged:
+                merged.append(value)
+    return merged
 
 
 class TikTokExtractor:
@@ -60,6 +130,11 @@ class TikTokExtractor:
             "socket_timeout": 30,
             "retries": self.retry_times,
             "fragment_retries": self.retry_times,
+            "http_headers": {
+                "User-Agent": _BROWSER_UA,
+                "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+                "Referer": "https://www.tiktok.com/",
+            },
         }
         try:
             import imageio_ffmpeg
@@ -107,22 +182,23 @@ class TikTokExtractor:
             if isinstance(urls, list) and urls:
                 image_urls.append(str(urls[0]))
 
-        def first_url(*values: Any) -> str:
-            for value in values:
-                if isinstance(value, str) and value:
-                    return value
-                if isinstance(value, dict):
-                    urls = value.get("urlList") or value.get("url_list")
-                    if isinstance(urls, list) and urls:
-                        return str(urls[0])
-            return ""
-
-        play_url = first_url(
-            video.get("playAddr"),
-            video.get("play_addr"),
-            video.get("downloadAddr"),
-            video.get("download_addr"),
+        media_urls = _merge_urls(
+            _urls_from_value(video.get("playAddr")),
+            _urls_from_value(video.get("play_addr")),
+            _urls_from_value(video.get("downloadAddr")),
+            _urls_from_value(video.get("download_addr")),
+            _urls_from_value(video.get("playApi")),
+            _urls_from_value(video.get("play_api")),
         )
+        for bit_rate in video.get("bitRate") or video.get("bit_rate") or []:
+            if not isinstance(bit_rate, dict):
+                continue
+            media_urls = _merge_urls(
+                media_urls,
+                _urls_from_value(bit_rate.get("playAddr")),
+                _urls_from_value(bit_rate.get("play_addr")),
+            )
+        play_url = media_urls[0] if media_urls else ""
         description = str(payload.get("desc") or payload.get("description") or "")
         challenges = payload.get("challenges") or payload.get("textExtra") or []
         hashtags: List[str] = []
@@ -138,6 +214,7 @@ class TikTokExtractor:
 
         raw = dict(payload)
         raw["_fallback_media_url"] = play_url
+        raw["_fallback_media_urls"] = media_urls
         raw["_fallback_image_urls"] = image_urls
         return TikTokItem(
             item_id=item_id,
@@ -175,7 +252,8 @@ class TikTokExtractor:
             duration=float(video["duration"]) if video.get("duration") else None,
             hashtags=hashtags,
             image_urls=image_urls,
-            thumbnail=first_url(video.get("cover"), video.get("originCover")),
+            thumbnail=_first_url_from_value(video.get("cover"))
+            or _first_url_from_value(video.get("originCover")),
             raw_metadata=raw,
         )
 
@@ -255,6 +333,7 @@ class TikTokExtractor:
     async def download(self, item: TikTokItem, output_stem: Path) -> Path:
         has_browser_media = bool(
             item.raw_metadata.get("_fallback_media_url")
+            or item.raw_metadata.get("_fallback_media_urls")
             or item.raw_metadata.get("_fallback_image_urls")
         )
         if has_browser_media:
@@ -295,14 +374,16 @@ class TikTokExtractor:
 
     async def _download_direct(self, item: TikTokItem, output_stem: Path) -> Path:
         headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/139.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _BROWSER_UA,
+            "Accept": "*/*",
+            "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Origin": "https://www.tiktok.com",
             "Referer": item.webpage_url or "https://www.tiktok.com/",
             **item.http_headers,
         }
+        cookie_header = _load_cookie_header(self.cookie_file)
+        if cookie_header:
+            headers["Cookie"] = cookie_header
         timeout = aiohttp.ClientTimeout(total=300)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
             if item.media_type == "photo":
@@ -313,37 +394,51 @@ class TikTokExtractor:
                 saved = 0
                 for index, url in enumerate(urls, 1):
                     path = output_stem / f"{index:03d}.jpg"
-                    if await self._download_direct_url(session, str(url), path):
+                    ok, _error = await self._download_direct_url(session, str(url), path)
+                    if ok:
                         saved += 1
                 if not saved:
                     raise RuntimeError("all slideshow image downloads failed")
                 return output_stem
 
-            url = str(item.raw_metadata.get("_fallback_media_url") or "")
-            if not url:
+            urls = _merge_urls(
+                item.raw_metadata.get("_fallback_media_urls") or [],
+                [str(item.raw_metadata.get("_fallback_media_url") or "")],
+            )
+            if not urls:
                 raise RuntimeError("browser payload contains no media URL")
             path = output_stem.with_suffix(".mp4")
-            if not await self._download_direct_url(session, url, path):
-                raise RuntimeError("direct media request failed")
-            return path
+            errors: List[str] = []
+            for url in urls:
+                ok, error = await self._download_direct_url(session, url, path)
+                if ok:
+                    return path
+                if error:
+                    errors.append(error)
+            detail = "; ".join(errors[-3:]) if errors else "all URLs failed"
+            raise RuntimeError(f"direct media request failed: {detail}")
 
     async def _download_direct_url(
         self,
         session: aiohttp.ClientSession,
         url: str,
         path: Path,
-    ) -> bool:
+    ) -> tuple[bool, str]:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         try:
             async with session.get(url, proxy=self.proxy or None) as response:
                 if response.status != 200:
-                    return False
+                    return False, f"HTTP {response.status}"
                 async with aiofiles.open(tmp, "wb") as handle:
                     async for chunk in response.content.iter_chunked(64 * 1024):
                         await handle.write(chunk)
             tmp.replace(path)
-            return path.exists() and path.stat().st_size > 0
+            if path.exists() and path.stat().st_size > 0:
+                return True, ""
+            return False, "empty file"
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
         finally:
             if tmp.exists():
                 tmp.unlink()

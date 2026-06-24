@@ -51,3 +51,6 @@ config/tiktok.cookies.txt
 .vscode/
 .omc/
 .gstack/
+
+config/tiktok.cookies.txt
+config/tiktok.storage.json
