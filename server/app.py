@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from cli.main import run_topic_crawls
@@ -58,7 +59,7 @@ def build_app(config: ConfigLoader) -> FastAPI:
     server_cfg = config.get("server") or {}
     manager = JobManager(
         executor=executor,
-        max_concurrency=int(config.get("thread") or 2),
+        max_concurrency=int(server_cfg.get("max_concurrent_jobs") or 3),
         max_jobs=int(server_cfg.get("max_jobs") or JobManager.DEFAULT_MAX_JOBS),
         job_ttl_seconds=float(
             server_cfg.get("job_ttl_seconds") or JobManager.DEFAULT_JOB_TTL_SECONDS
@@ -75,6 +76,13 @@ def build_app(config: ConfigLoader) -> FastAPI:
         version="1.0.0",
         description="Discover, rank and download TikTok videos by topic.",
         lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
     app.state.job_manager = manager
 
@@ -107,7 +115,7 @@ def build_app(config: ConfigLoader) -> FastAPI:
         return data
 
     @app.get("/api/v1/jobs")
-    async def list_jobs() -> Dict[str, List[Dict[str, Any]]]:
+    async def list_jobs() -> Dict[str, Any]:
         jobs = []
         for job in await manager.list_jobs():
             data = job.to_dict()
@@ -116,7 +124,11 @@ def build_app(config: ConfigLoader) -> FastAPI:
             except Exception:
                 data["topic"] = data.pop("url", "")
             jobs.append(data)
-        return {"jobs": jobs}
+        capacity = await manager.capacity()
+        return {
+            **capacity,
+            "jobs": jobs,
+        }
 
     return app
 

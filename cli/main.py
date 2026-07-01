@@ -74,7 +74,7 @@ async def run_topic_crawls(
     discovery = TikTokSearchDiscovery(
         cookie_file=cookie_file,
         proxy=str(config.get("proxy") or ""),
-        headless=_as_bool(browser_cfg.get("headless"), True),
+        headless=_as_bool(browser_cfg.get("headless"), False),
         max_scrolls=int(browser_cfg.get("max_scrolls") or 120),
         idle_rounds=int(browser_cfg.get("idle_rounds") or 10),
         wait_timeout_seconds=int(browser_cfg.get("wait_timeout_seconds") or 120),
@@ -189,7 +189,9 @@ def build_parser() -> argparse.ArgumentParser:
     crawl.add_argument("--region", help="Market code, e.g. VN")
     crawl.add_argument("--language", help="Language code, e.g. vi")
 
-    capture = subparsers.add_parser("capture-cookies", help="Export TikTok login cookies")
+    capture = subparsers.add_parser(
+        "capture-cookies", help="Export TikTok login cookies"
+    )
     capture.add_argument("--headless", action="store_true")
 
     serve = subparsers.add_parser("serve", help="Run REST API")

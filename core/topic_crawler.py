@@ -18,6 +18,8 @@ from utils.validators import sanitize_filename
 
 logger = setup_logger("TopicCrawler")
 
+_AUDIO_EXTENSIONS = {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"}
+
 
 def _normalize_text(value: str) -> str:
     return unicodedata.normalize("NFKC", str(value or "")).casefold().strip()
@@ -38,14 +40,15 @@ def _match_item(item: TikTokItem, terms: Sequence[str]) -> str:
 
 
 def _eligible(item: TikTokItem, *, cutoff: Optional[int], terms: Sequence[str]) -> bool:
-    if item.view_count is None:
-        return False
     if cutoff is not None and (item.create_time is None or item.create_time < cutoff):
         return False
     matched = _match_item(item, terms)
-    if not matched:
+    if matched:
+        item.matched_query = matched
+        return True
+    if not item.description and not item.title and not item.hashtags:
         return False
-    item.matched_query = matched
+    item.matched_query = ""
     return True
 
 
@@ -80,7 +83,10 @@ class TopicCrawler:
         self.database = database
         self.extractor = extractor
         self.discovery = discovery
-        self.semaphore = asyncio.Semaphore(max(1, int(thread)))
+        self.worker_count = max(1, int(thread))
+        self.discovery_semaphore = asyncio.Semaphore(min(4, self.worker_count))
+        self.extract_semaphore = asyncio.Semaphore(self.worker_count)
+        self.download_semaphore = asyncio.Semaphore(min(8, self.worker_count))
 
     async def crawl(
         self,
@@ -242,18 +248,33 @@ class TopicCrawler:
         region: str,
         language: str,
     ) -> List[str]:
+        terms = topic.search_terms()
+        if not terms:
+            return []
+        per_term_limit = min(
+            candidate_limit,
+            max(120, candidate_limit // len(terms) + 50),
+        )
+
+        async def discover_one(term: str) -> List[str]:
+            async with self.discovery_semaphore:
+                try:
+                    found = await self.discovery.discover(
+                        term,
+                        candidate_limit=per_term_limit,
+                        region=region,
+                        language=language,
+                    )
+                    logger.info("Discovery term=%s found=%s", term, len(found))
+                    return found
+                except Exception as exc:
+                    logger.warning("Discovery failed term=%s error=%s", term, exc)
+                    return []
+
+        batches = await asyncio.gather(*(discover_one(term) for term in terms))
         seen = set()
         urls: List[str] = []
-        for term in topic.search_terms():
-            remaining = candidate_limit - len(urls)
-            if remaining <= 0:
-                break
-            found = await self.discovery.discover(
-                term,
-                candidate_limit=remaining,
-                region=region,
-                language=language,
-            )
+        for found in batches:
             for url in found:
                 item_id = url.rstrip("/").rsplit("/", 1)[-1].split("?", 1)[0]
                 if item_id in seen:
@@ -266,7 +287,7 @@ class TopicCrawler:
 
     async def _extract_candidates(self, urls: Sequence[str]) -> List[TikTokItem]:
         async def extract_one(url: str) -> Optional[TikTokItem]:
-            async with self.semaphore:
+            async with self.extract_semaphore:
                 metadata_getter = getattr(self.discovery, "get_item_metadata", None)
                 payload = metadata_getter(url) if callable(metadata_getter) else None
                 if payload:
@@ -309,7 +330,7 @@ class TopicCrawler:
                 "_fallback_image_urls"
             ):
                 return item
-            async with self.semaphore:
+            async with self.extract_semaphore:
                 try:
                     current = await self.extractor.extract(
                         item.webpage_url or item.source_url
@@ -334,10 +355,17 @@ class TopicCrawler:
         async def download_one(item: TikTokItem) -> None:
             existing = await self.database.get_downloaded_path(item.item_id)
             if existing:
-                item.downloaded_path = existing
-                item.download_status = "skipped"
-                return
-            async with self.semaphore:
+                existing_path = Path(existing)
+                is_audio_only = (
+                    item.media_type == "video"
+                    and existing_path.is_file()
+                    and existing_path.suffix.lower() in _AUDIO_EXTENSIONS
+                )
+                if not is_audio_only:
+                    item.downloaded_path = existing
+                    item.download_status = "skipped"
+                    return
+            async with self.download_semaphore:
                 stem = video_dir / f"{item.rank:03d}_{item.item_id}"
                 try:
                     path = await self.extractor.download(item, stem)
@@ -351,6 +379,13 @@ class TopicCrawler:
                 except Exception as exc:
                     item.download_status = "failed"
                     item.download_error = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "Download failed rank=%s item=%s url=%s error=%s",
+                        item.rank,
+                        item.item_id,
+                        item.webpage_url or item.source_url,
+                        item.download_error,
+                    )
                     await self.database.record_download(
                         item.item_id,
                         status="failed",
@@ -407,6 +442,44 @@ class TopicCrawler:
                 row = item.to_dict()
                 row["topic"] = topic
                 handle.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+
+        failed_items = [item for item in items if item.download_status == "failed"]
+        failure_fieldnames = [
+            "rank",
+            "topic",
+            "matched_query",
+            "item_id",
+            "source_url",
+            "download_error",
+            "description",
+            "view_count",
+            "like_count",
+            "comment_count",
+            "share_count",
+        ]
+        with (topic_dir / "failures.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=failure_fieldnames)
+            writer.writeheader()
+            for item in failed_items:
+                row = item.to_dict()
+                row["topic"] = topic
+                writer.writerow({key: row.get(key, "") for key in failure_fieldnames})
+
+        with (topic_dir / "failures.jsonl").open("w", encoding="utf-8") as handle:
+            for item in failed_items:
+                row = item.to_dict()
+                row["topic"] = topic
+                handle.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+
+        with (topic_dir / "download-failures.log").open("w", encoding="utf-8") as handle:
+            for item in failed_items:
+                handle.write(
+                    (
+                        f"rank={item.rank} item_id={item.item_id} "
+                        f"url={item.webpage_url or item.source_url}\n"
+                        f"error={item.download_error}\n\n"
+                    )
+                )
 
         manifest = {
             "run_id": run_id,

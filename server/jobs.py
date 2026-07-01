@@ -85,7 +85,8 @@ class JobManager:
     ):
         self.executor = executor
         self._jobs: Dict[str, DownloadJob] = {}
-        self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        self.max_concurrency = max(1, int(max_concurrency))
+        self._semaphore = asyncio.Semaphore(self.max_concurrency)
         self._lock = asyncio.Lock()
         self.max_jobs = max(1, int(max_jobs))
         self.job_ttl_seconds = max(0.0, float(job_ttl_seconds))
@@ -155,6 +156,20 @@ class JobManager:
     async def list_jobs(self) -> List[DownloadJob]:
         async with self._lock:
             return list(self._jobs.values())
+
+    async def capacity(self) -> Dict[str, int]:
+        async with self._lock:
+            running = sum(
+                1 for job in self._jobs.values() if job.status == JobStatus.RUNNING
+            )
+            pending = sum(
+                1 for job in self._jobs.values() if job.status == JobStatus.PENDING
+            )
+            return {
+                "running_count": running,
+                "pending_count": pending,
+                "max_concurrent_jobs": self.max_concurrency,
+            }
 
     async def shutdown(self) -> None:
         """等待所有 pending/running 任务结束。"""

@@ -3,12 +3,12 @@ DEFAULT_CONFIG: dict[str, object] = {
     "database_path": "tiktok_downloader.db",
     "cookie_file": "config/tiktok.cookies.txt",
     "proxy": "",
-    "thread": 5,
+    "thread": 8,
     "retry_times": 3,
     "video_quality": "highest",
     "crawl": {
         "limit": 100,
-        "days": 30,
+        "days": 0,
         "candidate_limit": 1000,
         "region": "VN",
         "language": "vi",
@@ -22,6 +22,7 @@ DEFAULT_CONFIG: dict[str, object] = {
         "wait_timeout_seconds": 120,
     },
     "server": {
+        "max_concurrent_jobs": 3,
         "max_jobs": 500,
         "job_ttl_seconds": 86400,
     },

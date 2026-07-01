@@ -64,5 +64,19 @@ python run.py serve --host 127.0.0.1 --port 8000
 }
 ```
 
+`GET /api/v1/jobs` returns capacity fields for UI:
+
+```json
+{
+  "running_count": 1,
+  "pending_count": 0,
+  "max_concurrent_jobs": 3,
+  "jobs": []
+}
+```
+
+`thread` controls workers inside one crawl job. `server.max_concurrent_jobs`
+controls how many API jobs can run at the same time.
+
 TikTok search results are personalized and region-dependent. Ranking represents
 the candidate set collected during that run, not every video on TikTok.
